@@ -176,4 +176,47 @@ async def proxy_chat_completions(
     api_key = _extract_api_key(authorization)
     model = args.model
     if not api_key:
-        raise HTTPException(status_code
+        raise HTTPException(status_code=400, detail="API key not provided")
+
+    contents, system_instruction = MessageConverter(args.messages).convert()
+
+    # Transform args into Gemini API format
+    gemini_payload = {
+        "contents": contents,
+        "safetySettings": [
+            {
+                "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
+                "threshold": "BLOCK_ONLY_HIGH"
+            }
+        ],
+        "generationConfig": {
+            "temperature": args.temperature,
+            "maxOutputTokens": args.max_tokens,
+            "topP": args.top_p,
+            "topK": 10
+        }
+    }
+    if system_instruction:
+        gemini_payload["systemInstruction"] = system_instruction
+
+    if args.stream:
+        return StreamingResponse(
+            stream_gemini_response(model, gemini_payload, api_key),
+            media_type="text/event-stream"
+        )
+    else:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                GEMINI_ENDPOINT.format(model),
+                json=gemini_payload,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key
+                }
+            )
+            if response.status_code != 200:
+                return JSONResponse(content=response.json(), status_code=response.status_code)
+
+            response_json = response.json()
+            openai_compatible_response = convert_gemini_to_openai_response(response_json, args.model)
+            return JSONResponse(openai_compatible_response)
