@@ -1,9 +1,8 @@
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
 import httpx
 from typing import Dict
-from .base import stream_openai_response, OpenAIProxyArgs
+from .base import stream_openai_response
 
 router = APIRouter()
 
@@ -49,7 +48,11 @@ async def proxy_models(platform: str, authorization: str = Header(...)):
 
 
 @router.post("/{platform}/chat/completions")
-async def proxy_chat_completions(platform: str, args: OpenAIProxyArgs, authorization: str = Header(...)):
+async def proxy_chat_completions(
+    platform: str,
+    request: Request,
+    authorization: str = Header(...)
+):
     if platform not in PLATFORM_API_URLS:
         raise HTTPException(
             status_code=404, detail=f"Platform '{platform}' not supported")
@@ -60,9 +63,10 @@ async def proxy_chat_completions(platform: str, args: OpenAIProxyArgs, authoriza
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json"
     }
-    payload = args.dict(exclude_none=True)
+    # 直接透传原始 JSON，保留 tools、tool_choice、tool_calls 等所有字段
+    payload = await request.json()
 
-    if args.stream:
+    if payload.get("stream"):
         return StreamingResponse(
             stream_openai_response(api_url, payload, headers),
             media_type="text/event-stream",
@@ -70,7 +74,7 @@ async def proxy_chat_completions(platform: str, args: OpenAIProxyArgs, authoriza
                      "X-Experimental-Stream-Data": "true"}
         )
     else:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             try:
                 response = await client.post(api_url, json=payload, headers=headers)
                 response.raise_for_status()
