@@ -18,6 +18,36 @@ PLATFORM_API_URLS: Dict[str, str] = {
 }
 
 
+def _extract_api_key(authorization: str) -> str:
+    parts = authorization.strip().split(" ", 1)
+    return parts[1].strip() if len(parts) == 2 else parts[0].strip()
+
+
+@router.get("/{platform}/models")
+async def proxy_models(platform: str, authorization: str = Header(...)):
+    if platform not in PLATFORM_API_URLS:
+        raise HTTPException(
+            status_code=404, detail=f"Platform '{platform}' not supported")
+
+    models_url = PLATFORM_API_URLS[platform].replace("/chat/completions", "/models")
+    api_key = _extract_api_key(authorization)
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.get(models_url, headers=headers)
+            response.raise_for_status()
+            return JSONResponse(response.json())
+        except httpx.HTTPStatusError as e:
+            raise HTTPException(
+                status_code=e.response.status_code, detail=str(e.response.text))
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+
+
 @router.post("/{platform}/chat/completions")
 async def proxy_chat_completions(platform: str, args: OpenAIProxyArgs, authorization: str = Header(...)):
     if platform not in PLATFORM_API_URLS:
@@ -25,7 +55,7 @@ async def proxy_chat_completions(platform: str, args: OpenAIProxyArgs, authoriza
             status_code=404, detail=f"Platform '{platform}' not supported")
 
     api_url = PLATFORM_API_URLS[platform]
-    api_key = authorization.split(" ")[1]
+    api_key = _extract_api_key(authorization)
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json"
