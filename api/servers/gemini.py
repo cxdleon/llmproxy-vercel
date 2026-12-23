@@ -12,7 +12,6 @@ import httpx
 from typing import List, Dict, Optional, Tuple
 import time
 import json
-import re
 
 router = APIRouter()
 
@@ -88,38 +87,68 @@ def convert_gemini_to_openai_response(gemini_response: dict, model: str) -> dict
 
 
 async def stream_gemini_response(model: str, payload: dict, api_key: str):
-    text_pattern = re.compile(r'"text": "(.*?)"')
+    stream_url = f"{GEMINI_STREAM_ENDPOINT.format(model)}?alt=sse"
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         async with client.stream(
             "POST",
-            GEMINI_STREAM_ENDPOINT.format(model),
+            stream_url,
             json=payload,
             headers={
                 "Content-Type": "application/json",
                 "x-goog-api-key": api_key
             }
         ) as response:
+            if response.status_code != 200:
+                error_body = await response.aread()
+                error_text = error_body.decode("utf-8", errors="ignore")
+                error_chunk = {
+                    "id": f"chatcmpl-{int(time.time())}",
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "content": f"[Gemini API Error {response.status_code}]: {error_text}"
+                        },
+                        "finish_reason": "stop"
+                    }]
+                }
+                yield f"data: {json.dumps(error_chunk, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
             async for line in response.aiter_lines():
                 line = line.strip()
-                match = text_pattern.search(line)
-                if match:
-                    text_content = match.group(1)
-                    text_content = json.loads(f'"{text_content}"')
-                    openai_format = {
-                        "id": f"chatcmpl-{int(time.time())}",
-                        "object": "chat.completion.chunk",
-                        "created": int(time.time()),
-                        "model": model,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {
-                                "content": text_content
-                            },
-                            "finish_reason": None
-                        }]
-                    }
-                    yield f"data: {json.dumps(openai_format, ensure_ascii=False)}\n\n"
+                if not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if not data_str or data_str == "[DONE]":
+                    continue
+                try:
+                    data = json.loads(data_str)
+                    candidates = data.get("candidates", [])
+                    if not candidates:
+                        continue
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    for part in parts:
+                        text_content = part.get("text")
+                        if text_content:
+                            openai_format = {
+                                "id": f"chatcmpl-{int(time.time())}",
+                                "object": "chat.completion.chunk",
+                                "created": int(time.time()),
+                                "model": model,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": text_content},
+                                    "finish_reason": None
+                                }]
+                            }
+                            yield f"data: {json.dumps(openai_format, ensure_ascii=False)}\n\n"
+                except Exception:
+                    continue
 
             final_chunk = {
                 "id": f"chatcmpl-{int(time.time())}",
@@ -205,7 +234,7 @@ async def proxy_chat_completions(
             media_type="text/event-stream"
         )
     else:
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.post(
                 GEMINI_ENDPOINT.format(model),
                 json=gemini_payload,
